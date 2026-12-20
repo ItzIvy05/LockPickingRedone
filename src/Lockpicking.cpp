@@ -1,14 +1,12 @@
 #include "Lockpicking.h"
 #include "Settings.h"
 #include <algorithm>
-#include <cmath>
 #include <format>
 
 namespace LPR::Lockpicking {
     namespace {
         constexpr RE::FormID kLockpickID = 0x0000000A;
         constexpr RE::FormID kActorTypeNPCID = 0x00013794;
-        constexpr RE::FormID kLockpickIdleID = 0x000BB051;
 
         constexpr auto kPlugin = "LockPickingRedone.esp";
         constexpr RE::FormID kAnimQuestID = 0x00080A;
@@ -18,11 +16,9 @@ namespace LPR::Lockpicking {
         constexpr std::uint32_t kAliasLockTarget = 0;
         constexpr std::uint32_t kAliasPicker = 1;
 
-        constexpr RE::FormID kTravelPackageID = 0x00080B;
-
         RE::TESQuest* g_animQuest = nullptr;
-        RE::TESPackage* g_travelPackage = nullptr;
-        RE::TESIdleForm* g_lockpickIdle = nullptr;
+        RE::Setting* g_sweetSpotBase = nullptr;
+        RE::Setting* g_breakSkillBase = nullptr;
         bool g_promptOpen = false;
         bool g_promptQueued = false;
 
@@ -133,7 +129,7 @@ namespace LPR::Lockpicking {
             }
 
             const auto modifier = a_actor->AsActorValueOwner()->GetActorValue(RE::ActorValue::kLockpickingModifier);
-            return static_cast<int>(std::lround(modifier)) + Settings::GetSingleton()->PerkExpertise(a_actor);
+            return std::max(0, static_cast<int>(modifier) / 10 + Settings::GetSingleton()->PerkExpertise(a_actor));
         }
 
         int FollowerExpertise(RE::Actor* a_actor) {
@@ -185,7 +181,7 @@ namespace LPR::Lockpicking {
                     continue;
                 }
 
-                if (g_actorTypeNPC && !actor->HasKeyword(g_actorTypeNPC)) {
+                if (!actor->HasKeyword(g_actorTypeNPC)) {
                     continue;
                 }
 
@@ -216,18 +212,15 @@ namespace LPR::Lockpicking {
             return best;
         }
 
-        void SetGameSetting(RE::GameSettingCollection* a_collection, const char* a_name, float a_value) {
-            if (auto* setting = a_collection->GetSetting(a_name)) {
-                setting->data.f = a_value;
+        RE::Setting* RequireSetting(RE::GameSettingCollection* a_collection, const char* a_name) {
+            auto* setting = a_collection->GetSetting(a_name);
+            if (!setting) {
+                SKSE::stl::report_and_fail(std::format("Lock Picking Redone: game setting {} was not found.", a_name));
             }
+            return setting;
         }
 
         void ApplyDifficulty(int a_lockClass, int a_expertise, RE::Actor* a_player) {
-            auto* collection = RE::GameSettingCollection::GetSingleton();
-            if (!collection) {
-                return;
-            }
-
             const auto* settings = Settings::GetSingleton();
 
             constexpr float kSweetSpotAngle = 0.75f;
@@ -246,68 +239,45 @@ namespace LPR::Lockpicking {
             const auto power = a_player->AsActorValueOwner()->GetActorValue(RE::ActorValue::kLockpickingPowerModifier);
             const float durability = kDurability[a_lockClass - 1] * (1.0f + power / 100.0f);
 
-            SetGameSetting(collection, "fLockpickSkillSweetSpotBase", kSweetSpotAngle * multiplier);
-            SetGameSetting(collection, "fLockpickBreakSkillBase", durability);
+            g_sweetSpotBase->data.f = kSweetSpotAngle * multiplier;
+            g_breakSkillBase->data.f = durability;
         }
 
-        bool FillAlias(RE::TESQuest* a_quest, std::uint32_t a_aliasID, RE::TESObjectREFR* a_ref) {
-            if (!a_quest || !a_ref) {
-                return false;
-            }
+        bool FillAlias(std::uint32_t a_aliasID, RE::TESObjectREFR* a_ref) {
+            g_animQuest->ForceRefIntoAlias(a_aliasID, a_ref);
 
-            a_quest->ForceRefIntoAlias(a_aliasID, a_ref);
-
-            const bool filled = a_quest->GetAliasedRef(a_aliasID).get().get() == a_ref;
+            const bool filled = g_animQuest->GetAliasedRef(a_aliasID).get().get() == a_ref;
             logger::info("ForceRefIntoAlias alias {} -> {}", a_aliasID, filled ? "filled" : "FAILED");
 
             return filled;
         }
 
-        void SendLockpickAlarm(RE::TESObjectREFR* a_target, RE::Actor* a_thief) {
-            auto* collection = RE::GameSettingCollection::GetSingleton();
-            if (!collection || !a_target || !a_thief) {
+        // called by the travel package OnEnd fragment, so the picker is at the lock
+        // same rule the engine uses when an npc picks an owned door (TESObjectDOOR::Activate)
+        void PickerOpened(RE::StaticFunctionTag*, RE::TESObjectREFR* a_target, RE::Actor* a_picker) {
+            if (!a_target || !a_picker) {
                 return;
             }
 
-            RE::TESForm* owner = a_target->GetActorOwner();
-            if (!owner) {
-                owner = a_target->GetFactionOwner();
-            }
-
-            if (!owner) {
-                if (auto* cell = a_target->GetParentCell()) {
-                    owner = cell->GetActorOwner();
-                    if (!owner) {
-                        owner = cell->GetFactionOwner();
-                    }
-                }
-            }
-
-            auto* player = RE::PlayerCharacter::GetSingleton();
-            if (!owner || (player && owner == player->GetActorBase())) {
+            auto* owner = a_target->GetOwner();
+            if (!owner || owner == RE::PlayerCharacter::GetSingleton()->GetActorBase()) {
                 return;
             }
 
-            auto* trespass = collection->GetSetting("iCrimeGoldTrespass");
-            auto* stealMult = collection->GetSetting("fCrimeGoldSteal");
-            if (!trespass || !stealMult || stealMult->GetFloat() <= 0.0f) {
-                return;
-            }
+            a_picker->TrespassAlarm(a_target, owner, -1);
+            logger::info("{} picked an owned lock, trespass sent", SafeName(a_picker));
+        }
 
-            const auto gold = static_cast<std::int32_t>(std::ceil(static_cast<float>(trespass->GetInteger()) / stealMult->GetFloat()));
-            if (gold <= 0) {
-                return;
-            }
-
-            a_thief->StealAlarm(a_target, a_target->GetBaseObject(), 1, gold, owner, true);
+        bool RegisterNatives(RE::BSScript::IVirtualMachine* a_vm) {
+            a_vm->RegisterFunction("PickerOpened", "LockPickingRedone", PickerOpened);
+            return true;
         }
 
         void FollowerPicksLock(const Pending& a_pending) {
             const auto target = a_pending.target.get();
             const auto followerRef = a_pending.follower.get();
-            auto* player = RE::PlayerCharacter::GetSingleton();
 
-            if (!target || !followerRef || !player) {
+            if (!target || !followerRef) {
                 return;
             }
 
@@ -331,39 +301,17 @@ namespace LPR::Lockpicking {
                 follower->RemoveItem(g_lockpick, a_pending.picks, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
             }
 
-            SendLockpickAlarm(target.get(), follower);
-
-            if (g_animQuest) {
-                if (!g_animQuest->IsRunning()) {
-                    logger::info("quest not running, starting it: {}", g_animQuest->Start());
-                }
-
-                const bool filled = FillAlias(g_animQuest, kAliasLockTarget, target.get()) && FillAlias(g_animQuest, kAliasPicker, follower);
-
-                if (filled && g_travelPackage) {
-                    follower->EvaluatePackage(true, false);
-
-                    logger::info("{} sent to work the lock", SafeName(follower));
-                    return;
-                }
-
-                logger::warn("alias fill failed, unlocking directly");
+            if (!g_animQuest->IsRunning() && !g_animQuest->Start()) {
+                SKSE::stl::report_and_fail("Lock Picking Redone: the lockpicking quest would not start.");
             }
 
-            const auto from = follower->GetPosition();
-            const auto to = target->GetPosition();
-            follower->SetHeading(std::atan2(to.x - from.x, to.y - from.y));
-
-            if (g_lockpickIdle) {
-                if (auto* process = follower->GetActorRuntimeData().currentProcess) {
-                    process->PlayIdle(follower, g_lockpickIdle, target.get());
-                }
+            if (!FillAlias(kAliasLockTarget, target.get()) || !FillAlias(kAliasPicker, follower)) {
+                SKSE::stl::report_and_fail("Lock Picking Redone: the lockpicking quest aliases could not be filled.");
             }
 
-            lock->SetLocked(false);
-            lock->numTries = 0;
+            follower->EvaluatePackage(true, false);
 
-            RE::SendHUDMessage::ShowHUDMessage(std::format("{} works the lock open.", SafeName(follower)).c_str());
+            logger::info("{} sent to work the lock", SafeName(follower));
         }
 
         Pending g_pendingPrompt{};
@@ -510,6 +458,10 @@ namespace LPR::Lockpicking {
         ActivateHook<RE::TESObjectDOOR>::Install();
         ActivateHook<RE::TESObjectCONT>::Install();
 
+        if (!SKSE::GetPapyrusInterface()->Register(RegisterNatives)) {
+            SKSE::stl::report_and_fail("Lock Picking Redone: Papyrus natives could not be registered.");
+        }
+
         logger::info("Installed Activate vfunc hooks for doors and containers");
     }
 
@@ -518,25 +470,27 @@ namespace LPR::Lockpicking {
 
         g_lockpick = RE::TESForm::LookupByID<RE::TESBoundObject>(kLockpickID);
         g_actorTypeNPC = RE::TESForm::LookupByID<RE::BGSKeyword>(kActorTypeNPCID);
-        g_lockpickIdle = RE::TESForm::LookupByID<RE::TESIdleForm>(kLockpickIdleID);
-
-        if (auto* handler = RE::TESDataHandler::GetSingleton()) {
-            g_animQuest = handler->LookupForm<RE::TESQuest>(kAnimQuestID, kPlugin);
-            g_travelPackage = handler->LookupForm<RE::TESPackage>(kTravelPackageID, kPlugin);
+        if (!g_lockpick || !g_actorTypeNPC) {
+            SKSE::stl::report_and_fail("Lock Picking Redone: Lockpick or ActorTypeNPC is missing from Skyrim.esm.");
         }
 
-        logger::info("quest {} travel package {}", g_animQuest ? "ok" : "MISSING", g_travelPackage ? "ok" : "MISSING");
-
-        if (auto* collection = RE::GameSettingCollection::GetSingleton()) {
-            SetGameSetting(collection, "fLockpickSkillSweetSpotMult", 0.0f);
-            SetGameSetting(collection, "fLockpickBreakSkillMult", 0.0f);
-            SetGameSetting(collection, "fLockpickBreakNovice", 1.0f);
-            SetGameSetting(collection, "fLockpickBreakApprentice", 1.0f);
-            SetGameSetting(collection, "fLockpickBreakAdept", 1.0f);
-            SetGameSetting(collection, "fLockpickBreakExpert", 1.0f);
-            SetGameSetting(collection, "fLockpickBreakMaster", 1.0f);
+        g_animQuest = RE::TESDataHandler::GetSingleton()->LookupForm<RE::TESQuest>(kAnimQuestID, kPlugin);
+        if (!g_animQuest) {
+            SKSE::stl::report_and_fail(std::format("Lock Picking Redone: {} is missing or not loaded.", kPlugin));
         }
 
-        logger::info("Data loaded, lockpick form {}", g_lockpick ? "resolved" : "missing");
+        auto* collection = RE::GameSettingCollection::GetSingleton();
+        g_sweetSpotBase = RequireSetting(collection, "fLockpickSkillSweetSpotBase");
+        g_breakSkillBase = RequireSetting(collection, "fLockpickBreakSkillBase");
+
+        RequireSetting(collection, "fLockpickSkillSweetSpotMult")->data.f = 0.0f;
+        RequireSetting(collection, "fLockpickBreakSkillMult")->data.f = 0.0f;
+        RequireSetting(collection, "fLockpickBreakNovice")->data.f = 1.0f;
+        RequireSetting(collection, "fLockpickBreakApprentice")->data.f = 1.0f;
+        RequireSetting(collection, "fLockpickBreakAdept")->data.f = 1.0f;
+        RequireSetting(collection, "fLockpickBreakExpert")->data.f = 1.0f;
+        RequireSetting(collection, "fLockpickBreakMaster")->data.f = 1.0f;
+
+        logger::info("Data loaded");
     }
 }

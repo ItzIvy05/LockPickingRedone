@@ -1,6 +1,8 @@
 #include "Settings.h"
 
 #include <ClibUtil/simpleINI.hpp>
+#include <charconv>
+#include <format>
 
 namespace LPR {
     namespace {
@@ -14,35 +16,42 @@ namespace LPR {
         constexpr int kPicksBaseOptimal = 1;
         constexpr int kPicksScaleOptimal = 1;
 
-        struct DefaultPerk {
-            const char* key;
-            int value;
-            const char* comment;
-        };
+        template <class T>
+        bool Parse(std::string_view a_text, T& a_out, int a_base = 10) {
+            const auto* end = a_text.data() + a_text.size();
+            std::from_chars_result result{};
+            if constexpr (std::is_floating_point_v<T>) {
+                result = std::from_chars(a_text.data(), end, a_out);
+            } else {
+                result = std::from_chars(a_text.data(), end, a_out, a_base);
+            }
+            return result.ec == std::errc{} && result.ptr == end;
+        }
 
-        constexpr DefaultPerk kDefaultPerks[]{
-            { "000F392A~Skyrim.esm", 2, "; Novice Locks" },
-            { "000BE125~Skyrim.esm", 2, "; Apprentice Locks" },
-            { "000C3680~Skyrim.esm", 2, "; Adept Locks" },
-            { "000C3681~Skyrim.esm", 2, "; Expert Locks" },
-            { "000C3682~Skyrim.esm", 2, "; Master Locks" },
-        };
+        template <class T>
+        void Require(const CSimpleIniA& a_ini, T& a_out, const char* a_section, const char* a_key) {
+            const auto* text = a_ini.GetValue(a_section, a_key, nullptr);
+            if (!text) {
+                SKSE::stl::report_and_fail(std::format("Lock Picking Redone: [{}] {} is missing from {}.", a_section, a_key, kPath));
+            }
 
-        RE::BGSPerk* LookupPerk(const std::string& a_key) {
+            if (!Parse(clib_util::string::trim_copy(text), a_out)) {
+                SKSE::stl::report_and_fail(std::format("Lock Picking Redone: [{}] {} = {} in {} is not a number.", a_section, a_key, text, kPath));
+            }
+        }
+
+        RE::BGSPerk* LookupPerk(std::string_view a_key) {
             const auto sep = a_key.find('~');
-            if (sep == std::string::npos) {
+            if (sep == std::string_view::npos) {
                 return nullptr;
             }
 
             RE::FormID id{ 0 };
-            try {
-                id = static_cast<RE::FormID>(std::stoul(a_key.substr(0, sep), nullptr, 16));
-            } catch (...) {
+            if (!Parse(a_key.substr(0, sep), id, 16)) {
                 return nullptr;
             }
 
-            auto* handler = RE::TESDataHandler::GetSingleton();
-            return handler ? handler->LookupForm<RE::BGSPerk>(id, a_key.substr(sep + 1)) : nullptr;
+            return RE::TESDataHandler::GetSingleton()->LookupForm<RE::BGSPerk>(id, a_key.substr(sep + 1));
         }
     }
 
@@ -54,33 +63,38 @@ namespace LPR {
     void Settings::Load() {
         CSimpleIniA ini;
         ini.SetUnicode();
-        ini.LoadFile(kPath);
-
-        clib_util::ini::get_value(ini, minimum[0], "Expertise", "iMinimumNovice", ";Expertise needed to attempt a lock of this tier.");
-        clib_util::ini::get_value(ini, minimum[1], "Expertise", "iMinimumApprentice", nullptr);
-        clib_util::ini::get_value(ini, minimum[2], "Expertise", "iMinimumAdept", nullptr);
-        clib_util::ini::get_value(ini, minimum[3], "Expertise", "iMinimumExpert", nullptr);
-        clib_util::ini::get_value(ini, minimum[4], "Expertise", "iMinimumMaster", nullptr);
-
-        clib_util::ini::get_value(ini, followerPicksBase, "Follower", "iPicksBase", ";Picks a follower spends: base + scale * lock tier.");
-        clib_util::ini::get_value(ini, followerPicksScale, "Follower", "iPicksScale", nullptr);
-        clib_util::ini::get_value(ini, followerMaxDistance, "Follower", "fMaxDistance", ";Followers further away than this are ignored.");
-        clib_util::ini::get_value(ini, followerSkillPerExpertise, "Follower", "iSkillPerExpertise", ";No vanilla NPC owns a lockpicking perk, so a follower's expertise is their Lockpicking skill divided by this. Their perks win if higher. Set 0 to require perks.");
-
-        _perkKeys.clear();
-
-        if (!ini.GetSection(kPerkSection)) {
-            for (const auto& entry : kDefaultPerks) {
-                ini.SetLongValue(kPerkSection, entry.key, entry.value, entry.comment);
-            }
+        if (ini.LoadFile(kPath) < 0) {
+            SKSE::stl::report_and_fail(std::format("Lock Picking Redone: {} could not be read. Reinstall the mod.", kPath));
         }
 
-        ini.SaveFile(kPath);
+        Require(ini, minimum[0], "Expertise", "iMinimumNovice");
+        Require(ini, minimum[1], "Expertise", "iMinimumApprentice");
+        Require(ini, minimum[2], "Expertise", "iMinimumAdept");
+        Require(ini, minimum[3], "Expertise", "iMinimumExpert");
+        Require(ini, minimum[4], "Expertise", "iMinimumMaster");
+
+        Require(ini, followerPicksBase, "Follower", "iPicksBase");
+        Require(ini, followerPicksScale, "Follower", "iPicksScale");
+        Require(ini, followerMaxDistance, "Follower", "fMaxDistance");
+        Require(ini, followerSkillPerExpertise, "Follower", "iSkillPerExpertise");
+
+        if (!ini.GetSection(kPerkSection)) {
+            SKSE::stl::report_and_fail(std::format("Lock Picking Redone: [{}] is missing from {}.", kPerkSection, kPath));
+        }
+
+        _perkKeys.clear();
 
         CSimpleIniA::TNamesDepend keys;
         ini.GetAllKeys(kPerkSection, keys);
         for (const auto& key : keys) {
-            const auto value = static_cast<int>(ini.GetLongValue(kPerkSection, key.pItem, 0));
+            const auto* text = ini.GetValue(kPerkSection, key.pItem, nullptr);
+
+            int value{ 0 };
+            if (!Parse(clib_util::string::trim_copy(text), value)) {
+                logger::warn("Skipped perk {}: {} is not a number", key.pItem, text);
+                continue;
+            }
+
             if (value != 0) {
                 _perkKeys.emplace_back(key.pItem, value);
             }
@@ -97,16 +111,18 @@ namespace LPR {
             if (auto* perk = LookupPerk(key)) {
                 _perks.emplace_back(perk, value);
             } else {
-                logger::warn("Could not resolve perk {}", key);
+                logger::warn("Skipped perk {}: not found in the load order", key);
             }
         }
 
         auto* handler = RE::TESDataHandler::GetSingleton();
         for (int value = 1; value <= 10; ++value) {
             const auto id = static_cast<RE::FormID>(kFirstExpertiseList + value - 1);
-            if (auto* list = handler ? handler->LookupForm<RE::BGSListForm>(id, kPlugin) : nullptr) {
-                _lists.emplace_back(list, value);
+            auto* list = handler->LookupForm<RE::BGSListForm>(id, kPlugin);
+            if (!list) {
+                SKSE::stl::report_and_fail(std::format("Lock Picking Redone: expertise list {:03X} is missing from {}. Reinstall the mod.", id, kPlugin));
             }
+            _lists.emplace_back(list, value);
         }
 
         logger::info("Resolved {} of {} perks, {} expertise lists", _perks.size(), _perkKeys.size(), _lists.size());

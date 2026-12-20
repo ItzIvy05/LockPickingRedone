@@ -18,12 +18,12 @@ namespace LPR {
         [[nodiscard]] int ListExpertise(RE::Actor* a_actor) const;
         [[nodiscard]] int FollowerPicks(int a_lockClass, bool a_optimal) const;
 
-        int minimum[5]{ 1, 3, 5, 7, 9 };
+        int minimum[5]{};
 
-        int followerPicksBase{ 2 };
-        int followerPicksScale{ 2 };
-        float followerMaxDistance{ 1024.0f };
-        int followerSkillPerExpertise{ 10 };
+        int followerPicksBase{};
+        int followerPicksScale{};
+        float followerMaxDistance{};
+        int followerSkillPerExpertise{};
 
     private:
         std::vector<std::pair<std::string, int>> _perkKeys;
