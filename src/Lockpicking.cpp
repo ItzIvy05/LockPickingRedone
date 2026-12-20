@@ -56,8 +56,7 @@ namespace LPR::Lockpicking {
         struct ActivateHook {
             static constexpr std::size_t kActivateIndex = 0x37;
 
-            static bool thunk(RE::TESBoundObject* a_this, RE::TESObjectREFR* a_target, RE::TESObjectREFR* a_activator,
-                              std::uint8_t a_arg3, RE::TESBoundObject* a_object, std::int32_t a_count) {
+            static bool thunk(RE::TESBoundObject* a_this, RE::TESObjectREFR* a_target, RE::TESObjectREFR* a_activator, std::uint8_t a_arg3, RE::TESBoundObject* a_object, std::int32_t a_count) {
                 if (ShouldBlock(a_target, a_activator)) {
                     return false;
                 }
@@ -109,12 +108,20 @@ namespace LPR::Lockpicking {
             }
         }
 
+        struct IsItem {
+            RE::TESBoundObject* item;
+
+            bool operator()(RE::TESBoundObject& a_object) const {
+                return &a_object == item;
+            }
+        };
+
         int CountItem(RE::TESObjectREFR* a_owner, RE::TESBoundObject* a_item) {
             if (!a_owner || !a_item) {
                 return 0;
             }
 
-            auto counts = a_owner->GetInventoryCounts([a_item](RE::TESBoundObject& a_object) { return &a_object == a_item; });
+            auto counts = a_owner->GetInventoryCounts(IsItem{ a_item });
 
             const auto it = counts.find(a_item);
             return it != counts.end() ? it->second : 0;
@@ -193,8 +200,7 @@ namespace LPR::Lockpicking {
                 candidate.available = CountItem(actor, g_lockpick);
                 candidate.viable = candidate.expertise >= a_required && candidate.available >= candidate.cost;
 
-                logger::info("  teammate {} expertise {} picks {}/{} viable {}", SafeName(actor), candidate.expertise,
-                             candidate.available, candidate.cost, candidate.viable);
+                logger::info("  teammate {} expertise {} picks {}/{} viable {}", SafeName(actor), candidate.expertise, candidate.available, candidate.cost, candidate.viable);
 
                 if (!best.actor) {
                     best = candidate;
@@ -249,38 +255,12 @@ namespace LPR::Lockpicking {
                 return false;
             }
 
-            RE::BGSRefAlias* alias = nullptr;
-            for (auto* entry : a_quest->aliases) {
-                if (entry && entry->aliasID == a_aliasID) {
-                    alias = static_cast<RE::BGSRefAlias*>(entry);
-                    break;
-                }
-            }
+            a_quest->ForceRefIntoAlias(a_aliasID, a_ref);
 
-            if (!alias) {
-                logger::warn("alias {} not found on quest", a_aliasID);
-                return false;
-            }
+            const bool filled = a_quest->GetAliasedRef(a_aliasID).get().get() == a_ref;
+            logger::info("ForceRefIntoAlias alias {} -> {}", a_aliasID, filled ? "filled" : "FAILED");
 
-            auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-            if (!vm) {
-                return false;
-            }
-
-            auto* policy = vm->GetObjectHandlePolicy();
-            if (!policy) {
-                return false;
-            }
-
-            const auto handle = policy->GetHandleForObject(RE::BGSRefAlias::VMTYPEID, alias);
-
-            auto* args = RE::MakeFunctionArguments(static_cast<RE::TESObjectREFR*>(a_ref));
-            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
-
-            const bool sent = vm->DispatchMethodCall(handle, "ReferenceAlias", "ForceRefTo", args, callback);
-            logger::info("ForceRefTo alias {} -> {}", a_aliasID, sent ? "sent" : "FAILED");
-
-            return sent;
+            return filled;
         }
 
         void SendLockpickAlarm(RE::TESObjectREFR* a_target, RE::Actor* a_thief) {
@@ -314,8 +294,7 @@ namespace LPR::Lockpicking {
                 return;
             }
 
-            const auto gold =
-                static_cast<std::int32_t>(std::ceil(static_cast<float>(trespass->GetSInt()) / stealMult->GetFloat()));
+            const auto gold = static_cast<std::int32_t>(std::ceil(static_cast<float>(trespass->GetInteger()) / stealMult->GetFloat()));
             if (gold <= 0) {
                 return;
             }
@@ -334,7 +313,7 @@ namespace LPR::Lockpicking {
 
             auto* follower = followerRef->As<RE::Actor>();
             if (!follower || follower->IsDead() || !follower->IsPlayerTeammate()) {
-                RE::DebugNotification("There is no one here to work the lock.");
+                RE::SendHUDMessage::ShowHUDMessage("There is no one here to work the lock.");
                 return;
             }
 
@@ -345,7 +324,7 @@ namespace LPR::Lockpicking {
 
             if (a_pending.picks > 0) {
                 if (CountItem(follower, g_lockpick) < a_pending.picks) {
-                    RE::DebugNotification(std::format("{} has run out of lockpicks.", SafeName(follower)).c_str());
+                    RE::SendHUDMessage::ShowHUDMessage(std::format("{} has run out of lockpicks.", SafeName(follower)).c_str());
                     return;
                 }
 
@@ -359,24 +338,10 @@ namespace LPR::Lockpicking {
                     logger::info("quest not running, starting it: {}", g_animQuest->Start());
                 }
 
-                const bool filled = FillAlias(g_animQuest, kAliasLockTarget, target.get()) &&
-                                    FillAlias(g_animQuest, kAliasPicker, follower);
+                const bool filled = FillAlias(g_animQuest, kAliasLockTarget, target.get()) && FillAlias(g_animQuest, kAliasPicker, follower);
 
                 if (filled && g_travelPackage) {
-                    const auto followerHandle = follower->CreateRefHandle();
-
-                    if (auto* tasks = SKSE::GetTaskInterface()) {
-                        tasks->AddTask([followerHandle]() {
-                            const auto pointer = followerHandle.get();
-                            auto* actor = pointer.get();
-                            if (!actor) {
-                                return;
-                            }
-
-                            actor->EvaluatePackage(true, false);
-                            logger::info("evaluated packages for {}", SafeName(actor));
-                        });
-                    }
+                    follower->EvaluatePackage(true, false);
 
                     logger::info("{} sent to work the lock", SafeName(follower));
                     return;
@@ -398,27 +363,46 @@ namespace LPR::Lockpicking {
             lock->SetLocked(false);
             lock->numTries = 0;
 
-            RE::DebugNotification(std::format("{} works the lock open.", SafeName(follower)).c_str());
+            RE::SendHUDMessage::ShowHUDMessage(std::format("{} works the lock open.", SafeName(follower)).c_str());
         }
 
         Pending g_pendingPrompt{};
 
-        void PromptCallback(std::uintptr_t a_userData, std::uintptr_t a_button) {
-            logger::info("Prompt answered: arg0 {} arg1 {}", a_userData, a_button);
+        struct PickTask {
+            Pending pending;
+
+            void operator()() const {
+                FollowerPicksLock(pending);
+            }
+        };
+
+        void PromptCallback(std::uint8_t a_button) {
+            logger::info("Prompt answered: button {}", a_button);
 
             g_promptOpen = false;
 
             const auto pending = g_pendingPrompt;
             g_pendingPrompt = {};
 
-            if (a_userData != 0 || a_button != 0) {
+            if (a_button != 0) {
                 return;
             }
 
             if (auto* tasks = SKSE::GetTaskInterface()) {
-                tasks->AddTask([pending]() { FollowerPicksLock(pending); });
+                tasks->AddTask(PickTask{ pending });
             }
         }
+
+        struct PromptTask {
+            std::string text;
+
+            void operator()() const {
+                g_promptOpen = true;
+                g_promptQueued = false;
+
+                RE::MessageBoxMenu::Create(text.c_str(), PromptCallback, 0, RE::WARNING_TYPES::kScripts, RE::UI_DEPTH_PRIORITY::kMessage, "Yes", "No");
+            }
+        };
 
         void Prompt(const Pending& a_pending, std::string a_text) {
             auto* tasks = SKSE::GetTaskInterface();
@@ -429,16 +413,7 @@ namespace LPR::Lockpicking {
             g_promptQueued = true;
             g_pendingPrompt = a_pending;
 
-            tasks->AddTask([text = std::move(a_text)]() {
-                using CreateMessage_t = void (*)(const char*, void*, std::uint32_t, std::uint32_t, std::uint32_t,
-                                                 const char*, const char*, const char*);
-                static REL::Relocation<CreateMessage_t> createMessage{ RELOCATION_ID(51420, 52269) };
-
-                g_promptOpen = true;
-                g_promptQueued = false;
-
-                createMessage(text.c_str(), reinterpret_cast<void*>(&PromptCallback), 0, 4, 10, "Yes", "No", nullptr);
-            });
+            tasks->AddTask(PromptTask{ std::move(a_text) });
         }
 
         bool ShouldBlock(RE::TESObjectREFR* a_target, RE::TESObjectREFR* a_activator) {
@@ -506,14 +481,9 @@ namespace LPR::Lockpicking {
                 pending.picks = choice.cost;
 
                 if (playerCanPick) {
-                    Prompt(pending, std::format("You have nothing left to pick with.\n\n{} can open this {} lock for "
-                                                "{} lockpicks. Let them?",
-                                                SafeName(choice.actor), TierName(lockClass), choice.cost));
+                    Prompt(pending, std::format("You have nothing left to pick with.\n\n{} can open this {} lock for {} lockpicks. Let them?", SafeName(choice.actor), TierName(lockClass), choice.cost));
                 } else {
-                    Prompt(pending,
-                           std::format("A {} lock needs {} lockpicking expertise to make sense of, and yours is "
-                                       "{}.\n\n{} reckons they can work it open for {} lockpicks. Let them?",
-                                       TierName(lockClass), required, expertise, SafeName(choice.actor), choice.cost));
+                    Prompt(pending, std::format("A {} lock needs {} lockpicking expertise to make sense of, and yours is {}.\n\n{} reckons they can work it open for {} lockpicks. Let them?", TierName(lockClass), required, expertise, SafeName(choice.actor), choice.cost));
                 }
 
                 return true;
@@ -526,19 +496,11 @@ namespace LPR::Lockpicking {
             if (followerCanPick) {
                 const auto* name = SafeName(choice.actor);
 
-                RE::DebugMessageBox(
-                    std::format("A {} lock needs {} lockpicking expertise to make sense of, and yours is {}.\n\n{} "
-                                "could open it, but that would take {} lockpicks and {} is carrying {}. Trade some "
-                                "across and ask again.",
-                                TierName(lockClass), required, expertise, name, choice.cost, name, choice.available)
-                        .c_str());
+                RE::DebugMessageBox(std::format("A {} lock needs {} lockpicking expertise to make sense of, and yours is {}.\n\n{} could open it, but that would take {} lockpicks and {} is carrying {}. Trade some across and ask again.", TierName(lockClass), required, expertise, name, choice.cost, name, choice.available).c_str());
                 return true;
             }
 
-            RE::DebugMessageBox(std::format("You turn the pick over in the mechanism and get nowhere. A {} lock needs "
-                                            "{} lockpicking expertise, and yours is {}.",
-                                            TierName(lockClass), required, expertise)
-                                    .c_str());
+            RE::DebugMessageBox(std::format("You turn the pick over in the mechanism and get nowhere. A {} lock needs {} lockpicking expertise, and yours is {}.", TierName(lockClass), required, expertise).c_str());
             return true;
         }
 
@@ -563,8 +525,7 @@ namespace LPR::Lockpicking {
             g_travelPackage = handler->LookupForm<RE::TESPackage>(kTravelPackageID, kPlugin);
         }
 
-        logger::info("quest {} travel package {}", g_animQuest ? "ok" : "MISSING",
-                     g_travelPackage ? "ok" : "MISSING");
+        logger::info("quest {} travel package {}", g_animQuest ? "ok" : "MISSING", g_travelPackage ? "ok" : "MISSING");
 
         if (auto* collection = RE::GameSettingCollection::GetSingleton()) {
             SetGameSetting(collection, "fLockpickSkillSweetSpotMult", 0.0f);

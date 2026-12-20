@@ -4,7 +4,6 @@ if(NOT DEFINED ENV{COMMONLIB_SSE_FOLDER})
 endif()
 
 include(cmake/lib/copyOutputs.cmake)
-include(cmake/lib/automaticGameFolderOutput.cmake)
 include(cmake/lib/autoCollectSources.cmake)
 
 add_src_folder(src)
@@ -38,15 +37,13 @@ add_custom_target(Resource ALL DEPENDS ${RESOURCE_OUTPUT})
 
 set(ENABLE_SKYRIM_SE ON CACHE BOOL " " FORCE)
 set(ENABLE_SKYRIM_AE ON CACHE BOOL " " FORCE)
-set(ENABLE_SKYRIM_VR ON CACHE BOOL " " FORCE)
+set(ENABLE_SKYRIM_VR OFF CACHE BOOL " " FORCE)
 set(BUILD_TESTS OFF CACHE BOOL " " FORCE)
 
 add_subdirectory("$ENV{COMMONLIB_SSE_FOLDER}" ${CMAKE_CURRENT_BINARY_DIR}/_deps/clib-build)
 get_target_property(COMMONLIB_SRC_DIR CommonLibSSE SOURCE_DIR)
 
 find_path(CLIB_UTIL_INCLUDE_DIRS "ClibUtil/utils.hpp")
-find_path(CLIB_UTILS_QTR_INCLUDE_DIRS "ClibUtilsQTR/utils.hpp")
-find_path(SKSE_MCP_INCLUDE_DIRS "SKSEMCP/utils.hpp")
 
 file(
   GLOB_RECURSE
@@ -74,16 +71,11 @@ target_include_directories(
 	${PROJECT_NAME}
 	PRIVATE
 	${CLIB_UTIL_INCLUDE_DIRS}
-	${CLIB_UTILS_QTR_INCLUDE_DIRS}
-    ${SKSE_MCP_INCLUDE_DIRS}
 	${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE IS_HOST_PLUGIN)
 
-set(wildlander_output false)
-set(steam_owrt_output false)
-set(steam_mods_output true)
-set(lorerim_mods_output false)
-set(lorerim3_mods_output false)
-automaticGameFolderOutput(wildlander_output, steam_owrt_output, steam_mods_output lorerim_mods_output lorerim3_mods_output)
+if(DEFINED ENV{SKYRIM_MODS_FOLDER} AND IS_DIRECTORY "$ENV{SKYRIM_MODS_FOLDER}")
+  copyOutputs("$ENV{SKYRIM_MODS_FOLDER}/${PRODUCT_NAME}")
+endif()
